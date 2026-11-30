@@ -263,7 +263,7 @@ class ConvNetConfig(PretrainedConfig):
         initializer_range=0.02,
         n_aux_features=0,
         aux_features_vocab_size=5,
-        conv_dropout_p=0.16,
+        conv_dropout_p=0,
         seq_len=1000,
         lstm_pool_size=4,
         lstm_pool_stride=4,
@@ -422,6 +422,9 @@ class ConvNetForSequenceClassification(ConvNetPreTrainedModel):
 
         loss = None
         if labels is not None:
+            # print(f"labels shape: {labels.shape}", flush=True)
+            # print(f"problem type: {self.config.problem_type}", flush=True)
+            # print(f"num labels: {self.num_labels}", flush=True)
             if self.config.problem_type is None:
                 if self.num_labels == 1:
                     self.config.problem_type = "regression"
@@ -551,7 +554,7 @@ class ConvLayer(nn.Module):
     def __init__(
         self,
         hidden_size=None,
-        dropout_p=0.35,
+        dropout_p=0.0,
         **kwargs,
     ):
         super().__init__()
