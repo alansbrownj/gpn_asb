@@ -56,22 +56,22 @@ WANDB_PROJECT=your_project torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICE
     --ddp_find_unused_parameters False \
     --bf16 --bf16_full_eval \
 ```
-3. Extract embeddings
-    - Input file requires `chrom`, `start`, `end`
-    - Example:
-```bash
-torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}') -m gpn.ss.get_embeddings windows.parquet genome.fa.gz 100 your_output_dir \
-    results.parquet --per_device_batch_size 4000 --is_file --dataloader_num_workers 16
-```
-4. Variant effect prediction
-    - Input file requires `chrom`, `pos`, `ref`, `alt`
-    - Example:
-```bash
-torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}') -m gpn.ss.run_vep variants.parquet genome.fa.gz 512 your_output_dir results.parquet \
-    --per_device_batch-size 4000 --is_file --dataloader_num_workers 16
-```
 
 ## Citation
+[An apicomplexan-specific foundation model improves prediction of regulatory genomic signals in _Plasmodium falciparum_](https://doi.org/10.64898/2026.11.12.766050)
+```bibtex
+@article {Brown2026.11.12.766050,
+	author = {Brown, Alan S. and Yang, Jianyu and Llin{\'a}s, Manuel and Mahony, Shaun},
+	title = {An apicomplexan-specific foundation model improves prediction of regulatory genomic signals in Plasmodium falciparum},
+	elocation-id = {2026.11.12.766050},
+	year = {2026},
+	doi = {10.64898/2026.11.12.766050},
+	URL = {https://www.biorxiv.org/content/early/2026/11/16/2026.11.12.766050},
+	eprint = {https://www.biorxiv.org/content/early/2026/11/16/2026.11.12.766050.full.pdf},
+	journal = {bioRxiv}
+}
+```
+
 [GPN](https://doi.org/10.1073/pnas.2311219120):
 ```bibtex
 @article{benegas2023dna,
