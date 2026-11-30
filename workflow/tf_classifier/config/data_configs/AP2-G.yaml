@@ -1,0 +1,19 @@
+# Example per-target data config. post_chip_peak is resolved relative to the
+# Snakemake working directory; genome paths should point to your Pf3D7 fasta
+# (e.g. PlasmoDB Pf3D7 genome) and its samtools faidx index.
+pre_bws: ""
+pre_acc_peak: ""
+post_chip_peak: data/1024_AP2-G_merged_summits.bed
+post_chip_bam: ""
+genome_size_file: path/to/Pf3D7.fa.fai
+genome_fasta_file: path/to/Pf3D7.fa
+blacklist_file: ""
+input_window_length: 1512
+target_window_length: 512
+shift_center_buffer: 40 # min distance (bp) from peak summit to a window edge
+neg_exclude_context: true 
+augment_goal: 200000
+val_chrom:
+- Pf3D7_13_v3
+test_chrom:
+- Pf3D7_14_v3

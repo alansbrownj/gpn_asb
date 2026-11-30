@@ -1,0 +1,93 @@
+# Config template for workflow/tf_classifier/Snakefile.
+# GPN-style 512bp TF/chromatin classifier datasets, layer slicing, multi-seed
+# replicates, and optional backbone weight-freezing methods.
+#
+# Copy this file (and config/data_configs/) into a project directory, edit it,
+# and pass it with:  --configfile <project>/config.yaml
+# All relative paths below are resolved against the Snakemake working
+# directory (-d / --directory).
+
+# ---- Targets ----
+# One entry per ChIP target / mark. Each name needs a data config at
+# <data_config_dir>/<name>.yaml (see config/data_configs/AP2-G.yaml).
+tfs: [AP2-G]
+
+# ---- Data sources (read-only) and outputs (writable roots) ----
+data_config_dir: data_configs
+data_output_root: output/data/basic_style_GPN
+post_run_config_dir: output/data/basic_style_GPN/post_run_configs
+datasets_scratch_dir: output/datasets_basic_style_GPN
+test_chrom_root: output/test_chrom/basic_style_GPN
+val_chrom_root: output/val_chrom/basic_style_GPN
+
+# ---- Pretrained backbone ----
+# Local directory of a pretrained GPN (ConvNet) MLM checkpoint containing
+# config.json and model.safetensors.
+pretrained_checkpoint: path/to/pretrained_gpn_checkpoint_dir
+tokenizer: gonzalobenegas/tokenizer-dna-mlm
+
+# ---- Layer depth ----
+# arm_a trains the full-depth trunk (full_n_layers); arm_b trains the first
+# N conv layers for each N in slice_depths. Use [] to skip arm_b.
+full_n_layers: 25
+slice_depths: [2, 4, 8, 16]
+
+# ---- Seeds per arm ----
+seeds:
+  arm_a: [11, 22, 33]
+  arm_b: [11, 22, 33]
+
+# ---- Model conditions ----
+# pretrained = overlay pretrained_checkpoint weights onto the (sliced) trunk;
+# scratch    = random init (always trained with freeze_method=none).
+model_conditions: [pretrained, scratch]
+
+# ---- Freeze policy ----
+# Recorded as a label in the per-run metrics JSON only.
+freeze_policy:
+  pretrained_backbone_trainable: true
+
+# ---- Training hyperparameters ----
+train:
+  # LR for pretrained runs (and the base LR for freeze methods unless
+  # head_learning_rate overrides it).
+  learning_rate: 1.25e-06
+  # LR used when condition=scratch.
+  scratch_learning_rate: 1.25e-07
+  # Head LR override for freeze methods other than `none`
+  # (full_freeze / lpft / diff_lr). -1 = fall back to learning_rate.
+  # Ignored for freeze_method=none (and therefore for all scratch runs).
+  head_learning_rate: 1e-5
+  conv_dropout_p: 0
+  hidden_dropout_prob: 0.1
+  lstm_pool_size: 4
+  lstm_pool_stride: 2
+  max_steps: 20000
+  seq_length: 512
+  weight_decay: 0.01
+  warmup_steps: 1000
+  per_device_train_batch_size: 256
+  per_device_eval_batch_size: 256
+  gradient_accumulation_steps: 2
+
+classification_head: mean_pooling
+
+# ---- Freeze methods (applied to pretrained runs) ----
+#   none        : standard fine-tune, all params trainable (= "sliced" runs)
+#   full_freeze : backbone frozen for the whole run (linear probe)
+#   lpft        : linear probe, then unfreeze backbone at lpft_unfreeze_step
+#   diff_lr     : backbone LR = differential_lr_ratio * head LR from step 0
+# e.g. freeze_methods: [full_freeze, lpft, diff_lr]
+freeze_methods: [none]
+# Step at which LP-FT unfreezes the backbone. -1 = auto = max_steps // 2.
+lpft_unfreeze_step: -1
+# Backbone LR = ratio * head LR (lpft after unfreeze, diff_lr from step 0).
+differential_lr_ratio: 0.1
+# Step before which early stopping is suppressed.
+# -1 = auto: 0 for non-lpft, lpft_unfreeze_step + 4*eval_steps for lpft.
+early_stop_min_step: -1
+
+# ---- Output roots ----
+wandb_project: gpn_tf_classifier
+output_root: classifier_models
+eval_root: eval_outputs

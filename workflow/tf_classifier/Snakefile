@@ -1,0 +1,713 @@
+'''
+TF-classifier workflow on top of GPN: GPN-style 512bp datasets built from
+ChIP/ATAC summit BEDs, optional layer slicing of the pretrained trunk,
+multi-seed replicates, pretrained vs scratch, and optional backbone
+weight-freezing methods (none | full_freeze | lpft | diff_lr).
+
+freeze_methods: [none] reproduces the "sliced model" runs; adding
+full_freeze / lpft / diff_lr gives the "frozen weights" runs.
+
+Requires gpn_asb to be installed in the environment Snakemake runs from
+(this Snakefile imports gpn.data). See workflow/tf_classifier/README.md.
+
+Invoke (from a project directory holding config.yaml, data_configs/, data/):
+GPN_ASB=/path/to/gpn_asb
+snakemake -s $GPN_ASB/workflow/tf_classifier/Snakefile \
+    --configfile config.yaml \
+    --cores 2 --rerun-incomplete --latency-wait 4 \
+    --keep-going --jobs 12 --resources gpus=3 \
+    --executor slurm --workflow-profile $GPN_ASB/workflow/tf_classifier/profiles/slurm \
+    --use-conda --conda-frontend conda -n
+'''
+
+import os
+import pandas as pd
+import yaml
+
+from gpn.data import Genome, get_seq
+
+
+if "tfs" not in config:
+    raise ValueError(
+        "No config loaded. Pass --configfile (template: "
+        "workflow/tf_classifier/config/config.yaml)."
+    )
+
+
+TFS = list(config["tfs"])
+DATA_CONFIG_DIR = config["data_config_dir"]
+DATA_OUTPUT_ROOT = config["data_output_root"]
+POST_RUN_DIR = config["post_run_config_dir"]
+DATASETS_SCRATCH_DIR = config["datasets_scratch_dir"]
+TEST_CHROM_ROOT = config["test_chrom_root"]
+VAL_CHROM_ROOT = config["val_chrom_root"]
+
+PRETRAINED_CHECKPOINT = config["pretrained_checkpoint"]
+TOKENIZER = config["tokenizer"]
+
+FULL_N_LAYERS = int(config["full_n_layers"])
+SLICE_DEPTHS = [int(d) for d in config["slice_depths"]]
+
+SEEDS_ARM_A = [int(s) for s in config["seeds"]["arm_a"]]
+SEEDS_ARM_B = [int(s) for s in config["seeds"]["arm_b"]]
+
+MODEL_CONDITIONS = list(config["model_conditions"])
+PRETRAINED_BACKBONE_TRAINABLE = bool(
+    config["freeze_policy"]["pretrained_backbone_trainable"]
+)
+CLASSIFICATION_HEAD = config["classification_head"]
+
+# ---- Freeze methods (new) ----
+FREEZE_METHODS = list(config["freeze_methods"])
+LPFT_UNFREEZE_STEP = int(config.get("lpft_unfreeze_step", -1))
+DIFFERENTIAL_LR_RATIO = float(config.get("differential_lr_ratio", 0.1))
+EARLY_STOP_MIN_STEP = int(config.get("early_stop_min_step", -1))
+
+TRAIN = config["train"]
+HEAD_LEARNING_RATE = float(TRAIN.get("head_learning_rate", -1.0))
+SCRATCH_LEARNING_RATE = float(TRAIN.get("scratch_learning_rate", TRAIN["learning_rate"]))
+OUTPUT_ROOT = config["output_root"]
+EVAL_ROOT = config["eval_root"]
+WANDB_PROJECT = config["wandb_project"]
+
+METRICS_ROOT = f"{EVAL_ROOT}/per_run_metrics"
+AGGREGATED_METRICS_CSV = f"{EVAL_ROOT}/per_run_metrics.csv"
+
+PER_RUN_EVAL_DIR = f"{EVAL_ROOT}/per_run_auprc"
+AGGREGATE_EVAL_DIR = f"{EVAL_ROOT}/aggregate_auprc"
+# Must match run_auPRC_on_one.py naming: {name}__probs__{safe_model_name}__maxlen{max_length}.npy
+# We call with --model-names model and --name {chip_target}, so safe_model_name = "model"
+PER_RUN_PROBS_SUFFIX = f"__probs__model__maxlen{TRAIN['seq_length']}.npy"
+
+GPN_DATASET_SEED = 223344
+GPN_NEGATIVE_TYPES = ("neg_gc", "neg_random", "neg_flank")
+TEST_CHROM_PREFIX = "full_test_chrom"
+VAL_CHROM_PREFIX = "full_val_chrom"
+
+# Helper scripts ship next to this Snakefile.
+SCRIPTS_DIR = os.path.join(workflow.basedir, "scripts")
+
+
+wildcard_constraints:
+    arm="arm_a|arm_b",
+    condition="scratch|pretrained",
+    depth=r"\d+",
+    seed=r"\d+",
+    chip_target="|".join(TFS) if TFS else "[^/]+",
+    freeze_method="full_freeze|lpft|diff_lr|none",
+
+
+# ---- Utilities copied (logic unchanged) from the existing Snakefile ----
+
+def load_bed_df(path):
+    return pd.read_csv(
+        path,
+        sep="\t",
+        header=None,
+        names=["chrom", "start", "end", "type", "label", "strand"],
+    )
+
+
+def dedupe_bed_df(df):
+    if df.empty:
+        return df.reset_index(drop=True)
+    return df.drop_duplicates().reset_index(drop=True)
+
+
+def sample_without_replacement(df, n, seed):
+    if n <= 0:
+        return df.iloc[0:0].copy()
+    if n >= len(df):
+        return df.copy().reset_index(drop=True)
+    return df.sample(n=n, replace=False, random_state=seed).reset_index(drop=True)
+
+
+def capped_equal_allocations(capacities, target_total):
+    allocations = {name: 0 for name in capacities}
+    remaining_total = min(target_total, sum(capacities.values()))
+    active = [name for name, cap in capacities.items() if cap > 0]
+
+    while active and remaining_total > 0:
+        base = remaining_total // len(active)
+        remainder = remaining_total % len(active)
+        next_active = []
+        progressed = False
+
+        for idx, name in enumerate(sorted(active)):
+            desired = base + (1 if idx < remainder else 0)
+            available = capacities[name] - allocations[name]
+            take = min(available, desired)
+            allocations[name] += take
+            remaining_total -= take
+            progressed = progressed or take > 0
+            if allocations[name] < capacities[name]:
+                next_active.append(name)
+
+        if not progressed:
+            break
+        active = next_active
+
+    return allocations
+
+
+def build_gpn_train_negative_mix(cfg):
+    neg_paths = {
+        neg_type: cfg["bed"]["single_train_readcount_unbound"][neg_type]
+        for neg_type in GPN_NEGATIVE_TYPES
+    }
+    neg_dfs = {
+        neg_type: dedupe_bed_df(load_bed_df(path))
+        for neg_type, path in neg_paths.items()
+    }
+    capacities = {neg_type: len(df) for neg_type, df in neg_dfs.items()}
+    target_total = 2 * capacities["neg_gc"]
+    allocations = capped_equal_allocations(capacities, target_total)
+
+    sampled_negatives = []
+    for idx, neg_type in enumerate(GPN_NEGATIVE_TYPES):
+        sampled = sample_without_replacement(
+            neg_dfs[neg_type],
+            allocations[neg_type],
+            GPN_DATASET_SEED + idx,
+        )
+        if not sampled.empty:
+            sampled_negatives.append(sampled)
+
+    if sampled_negatives:
+        mixed_negatives = (
+            pd.concat(sampled_negatives, ignore_index=True)
+            .sample(frac=1, random_state=GPN_DATASET_SEED)
+            .reset_index(drop=True)
+        )
+    else:
+        mixed_negatives = pd.DataFrame(
+            columns=["chrom", "start", "end", "type", "label", "strand"]
+        )
+
+    return mixed_negatives, allocations, capacities, target_total
+
+
+def load_chip_target_config_get_fasta(wildcards):
+    with open(f"{DATA_CONFIG_DIR}/{wildcards.chip_target}.yaml", "r") as handle:
+        cfg = yaml.safe_load(handle)
+    return cfg["genome_fasta_file"]
+
+
+# ---- Expected training-run paths ----
+
+def freeze_methods_for(condition):
+    """Scratch ignores freeze methods (no pretrained backbone to freeze).
+    Emit it only under the sentinel 'none' so we get one run per (tf,depth,seed)
+    rather than one per (tf,depth,seed,fm).
+    """
+    if condition == "scratch":
+        return ["none"]
+    return FREEZE_METHODS
+
+
+def run_specs():
+    """(arm, tf, depth, condition, seed, freeze_method) tuples for every training run."""
+    specs = []
+    for tf in TFS:
+        for condition in MODEL_CONDITIONS:
+            for fm in freeze_methods_for(condition):
+                for seed in SEEDS_ARM_A:
+                    specs.append(("arm_a", tf, FULL_N_LAYERS, condition, seed, fm))
+    for tf in TFS:
+        for depth in SLICE_DEPTHS:
+            for condition in MODEL_CONDITIONS:
+                for fm in freeze_methods_for(condition):
+                    for seed in SEEDS_ARM_B:
+                        specs.append(("arm_b", tf, depth, condition, seed, fm))
+    return specs
+
+
+def training_outputs():
+    return [
+        f"{OUTPUT_ROOT}/{arm}/{tf}/depth-{depth}/{condition}/freeze-{fm}/seed-{seed}/model.safetensors"
+        for arm, tf, depth, condition, seed, fm in run_specs()
+    ]
+
+
+def per_run_metric_outputs():
+    return [
+        f"{METRICS_ROOT}/{arm}/{tf}/depth-{depth}/{condition}/freeze-{fm}/seed-{seed}.json"
+        for arm, tf, depth, condition, seed, fm in run_specs()
+    ]
+
+
+def arm_for_depth(depth):
+    return "arm_a" if int(depth) == FULL_N_LAYERS else "arm_b"
+
+
+def seeds_for_arm(arm):
+    return SEEDS_ARM_A if arm == "arm_a" else SEEDS_ARM_B
+
+
+def per_run_probs_for_tf_depth_method(wildcards):
+    """Input function: all .npy caches for the aggregate plot of (chip_target, depth, freeze_method).
+
+    Scratch is overlaid on every freeze-method aggregate plot using the
+    'freeze-none' bucket — there is only one scratch run per (tf,depth,seed),
+    not one per fm. Pretrained pulls from the freeze method named by the wildcard.
+    """
+    depth = int(wildcards.depth)
+    arm = arm_for_depth(depth)
+    seeds = seeds_for_arm(arm)
+    fm = wildcards.freeze_method
+    paths = []
+    for cond in MODEL_CONDITIONS:
+        cond_fm = "none" if cond == "scratch" else fm
+        for seed in seeds:
+            paths.append(
+                f"{PER_RUN_EVAL_DIR}/{arm}/{wildcards.chip_target}/depth-{depth}"
+                f"/{cond}/freeze-{cond_fm}/seed-{seed}/{wildcards.chip_target}{PER_RUN_PROBS_SUFFIX}"
+            )
+    return paths
+
+
+def per_run_plot_outputs():
+    return [
+        f"{PER_RUN_EVAL_DIR}/{arm}/{tf}/depth-{depth}/{condition}/freeze-{fm}/seed-{seed}/{tf}_PR.pdf"
+        for arm, tf, depth, condition, seed, fm in run_specs()
+    ]
+
+
+def aggregate_plot_outputs():
+    # Aggregate plots overlay all conditions × seeds for one freeze method.
+    # 'none' is also the scratch sentinel (overlaid as a baseline on every plot);
+    # it only gets its own plot when explicitly listed in freeze_methods
+    # (e.g. freeze_methods: [none] for the sliced-model runs).
+    combos = {
+        (tf, depth, fm)
+        for _, tf, depth, _, _, fm in run_specs()
+        if fm != "none" or "none" in FREEZE_METHODS
+    }
+    return [
+        f"{AGGREGATE_EVAL_DIR}/{tf}/depth-{depth}/freeze-{fm}/{tf}_d{depth}_PR.pdf"
+        for tf, depth, fm in combos
+    ]
+
+
+rule all:
+    input:
+        training_outputs(),
+        AGGREGATED_METRICS_CSV,
+        per_run_plot_outputs(),
+        aggregate_plot_outputs(),
+
+
+# ---- Data construction (adapted from the existing Snakefile's GPN rules) ----
+
+rule construct_dataset_single:
+    """
+    Summit-based GPN dataset config + bed files. Reads the (read-only) archive
+    config and writes a post_run.yaml to a workflow-owned location so the
+    live configs/data_configs/ tree is not modified.
+    """
+    input:
+        f"{DATA_CONFIG_DIR}/{{chip_target}}.yaml",
+    output:
+        config=f"{POST_RUN_DIR}/{{chip_target}}.post_run.yaml",
+    params:
+        datasets_dir=lambda wildcards: f"{DATASETS_SCRATCH_DIR}/{wildcards.chip_target}",
+    threads: 4
+    resources:
+        mem_mb=80000,
+    conda: "envs/tf_data.yaml"
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/dataset.py" \
+          --config {input} \
+          -o {params.datasets_dir} \
+          --post-run-output {output.config}
+        """
+
+
+rule remove_duplicate_entries:
+    input:
+        config=f"{POST_RUN_DIR}/{{chip_target}}.post_run.yaml",
+    output:
+        f"{DATASETS_SCRATCH_DIR}/{{chip_target}}/duplicates.txt",
+    params:
+        datasets_dir=lambda wildcards: f"{DATASETS_SCRATCH_DIR}/{wildcards.chip_target}",
+    shell:
+        r"""
+        for bed in {params.datasets_dir}/*.bed; do
+            total=$(wc -l < "$bed")
+            unique=$(sort -u "$bed" | wc -l)
+            dup=$(( total - unique ))
+            echo -e "$bed\t$dup" >> {output}.tmp
+            mv {output}.tmp {output}
+
+            sort -u "$bed" | shuf > "${{bed}}.tmp"
+            mv "${{bed}}.tmp" "$bed"
+        done
+        """
+
+
+rule get_sequences_and_make_train_dataset_gpn:
+    input:
+        config=f"{POST_RUN_DIR}/{{chip_target}}.post_run.yaml",
+        fasta=load_chip_target_config_get_fasta,
+        removed_duplicates=f"{DATASETS_SCRATCH_DIR}/{{chip_target}}/duplicates.txt",
+    output:
+        positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_positives.parquet",
+        negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_negatives.parquet",
+    threads: 4
+    run:
+        with open(input.config, "r") as handle:
+            cfg = yaml.safe_load(handle)
+
+        pos_bed_path = cfg["bed"]["single_train_readcount_bound"]["pos_shift"]
+        pos_bed = dedupe_bed_df(load_bed_df(pos_bed_path))
+        neg_bed, allocations, capacities, target_total = build_gpn_train_negative_mix(cfg)
+
+        print(
+            "GPN mixed train negatives target="
+            f"{target_total} capacities={capacities} allocations={allocations}",
+            flush=True,
+        )
+
+        genome = Genome(input.fasta, blacklist_path=None)
+        pos_df = get_seq(pos_bed, genome)
+        neg_df = get_seq(neg_bed, genome)
+
+        pos_df.to_parquet(output.positives, index=False)
+        neg_df.to_parquet(output.negatives, index=False)
+
+
+rule build_full_val_chrom_dataset_gpn:
+    input:
+        config=f"{DATA_CONFIG_DIR}/{{chip_target}}.yaml",
+    output:
+        pos_all=f"{VAL_CHROM_ROOT}/{{chip_target}}/{VAL_CHROM_PREFIX}_val_pos_all.parquet",
+        neg_all=f"{VAL_CHROM_ROOT}/{{chip_target}}/{VAL_CHROM_PREFIX}_val_neg_all.parquet",
+    params:
+        out_dir=lambda wildcards: f"{VAL_CHROM_ROOT}/{wildcards.chip_target}",
+        prefix=VAL_CHROM_PREFIX,
+    conda: "envs/tf_data.yaml"
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/test_chrom_dataset.py" \
+          -c {input.config} \
+          -o {params.out_dir} \
+          --prefix {params.prefix} \
+          --chrom-key val_chrom
+        """
+
+
+rule materialize_test_like_val_dataset_gpn:
+    input:
+        pos_all=f"{VAL_CHROM_ROOT}/{{chip_target}}/{VAL_CHROM_PREFIX}_val_pos_all.parquet",
+        neg_all=f"{VAL_CHROM_ROOT}/{{chip_target}}/{VAL_CHROM_PREFIX}_val_neg_all.parquet",
+    output:
+        positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_positives.parquet",
+        negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_negatives.parquet",
+    shell:
+        r"""
+        cp {input.pos_all} {output.positives}
+        cp {input.neg_all} {output.negatives}
+        """
+
+
+rule build_full_test_chrom_dataset_gpn:
+    input:
+        config=f"{DATA_CONFIG_DIR}/{{chip_target}}.yaml",
+    output:
+        pos_all=f"{TEST_CHROM_ROOT}/{{chip_target}}/{TEST_CHROM_PREFIX}_test_pos_all.parquet",
+        neg_all=f"{TEST_CHROM_ROOT}/{{chip_target}}/{TEST_CHROM_PREFIX}_test_neg_all.parquet",
+    params:
+        out_dir=lambda wildcards: f"{TEST_CHROM_ROOT}/{wildcards.chip_target}",
+        prefix=TEST_CHROM_PREFIX,
+    conda: "envs/tf_data.yaml"
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/test_chrom_dataset.py" \
+          -c {input.config} \
+          -o {params.out_dir} \
+          --prefix {params.prefix}
+        """
+
+
+rule materialize_test_chrom_dataset_gpn:
+    """
+    Copy the exhaustive test-chromosome parquets into DATA_OUTPUT_ROOT so the
+    training run can see them as test_{positives,negatives}.parquet. Without
+    this, run_classifier_sliced silently skips test evaluation.
+    """
+    input:
+        pos_all=f"{TEST_CHROM_ROOT}/{{chip_target}}/{TEST_CHROM_PREFIX}_test_pos_all.parquet",
+        neg_all=f"{TEST_CHROM_ROOT}/{{chip_target}}/{TEST_CHROM_PREFIX}_test_neg_all.parquet",
+    output:
+        positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_positives.parquet",
+        negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_negatives.parquet",
+    shell:
+        r"""
+        cp {input.pos_all} {output.positives}
+        cp {input.neg_all} {output.negatives}
+        """
+
+
+# ---- Training ----
+
+def pretrained_path_for(condition):
+    return PRETRAINED_CHECKPOINT if condition == "pretrained" else "None"
+
+
+rule train_gpn_sliced:
+    """
+    Train a classifier on top of the (optionally sliced) GPN trunk under one
+    of four weight-freezing methods: none | full_freeze | lpft | diff_lr.
+
+    Weight-loading order is enforced inside run_classifier_freeze.py:
+    seed -> random init -> overlay pretrained state_dict. Pretrained backbone
+    weights survive seeding.
+    """
+    input:
+        train_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_positives.parquet",
+        train_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_negatives.parquet",
+        val_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_positives.parquet",
+        val_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_negatives.parquet",
+        test_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_positives.parquet",
+        test_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_negatives.parquet",
+    output:
+        model_file=f"{OUTPUT_ROOT}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/model.safetensors",
+        model_dir=directory(f"{OUTPUT_ROOT}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/"),
+    threads: 2
+    resources:
+        mem_mb=64000,
+        gres="gpu:1",
+        gpus=1,
+        runtime=lambda wildcards: "3d" if int(wildcards.depth) >= 16 else "24h",
+    params:
+        data_dir=lambda wildcards: f"{DATA_OUTPUT_ROOT}/{wildcards.chip_target}",
+        pretrained_path=lambda wildcards: pretrained_path_for(wildcards.condition),
+        freeze_method=lambda wildcards: wildcards.freeze_method,
+        lpft_unfreeze_step=LPFT_UNFREEZE_STEP,
+        differential_lr_ratio=DIFFERENTIAL_LR_RATIO,
+        head_learning_rate=HEAD_LEARNING_RATE,
+        early_stop_min_step=EARLY_STOP_MIN_STEP,
+        classification_head=CLASSIFICATION_HEAD,
+        seq_length=TRAIN["seq_length"],
+        learning_rate=lambda wildcards: SCRATCH_LEARNING_RATE if wildcards.condition == "scratch" else TRAIN["learning_rate"],
+        weight_decay=TRAIN["weight_decay"],
+        conv_dropout_p=TRAIN["conv_dropout_p"],
+        hidden_dropout_prob=TRAIN["hidden_dropout_prob"],
+        lstm_pool_size=TRAIN["lstm_pool_size"],
+        lstm_pool_stride=TRAIN["lstm_pool_stride"],
+        max_steps=TRAIN["max_steps"],
+        warmup_steps=TRAIN["warmup_steps"],
+        train_batch=TRAIN["per_device_train_batch_size"],
+        eval_batch=TRAIN["per_device_eval_batch_size"],
+        grad_accum=TRAIN["gradient_accumulation_steps"],
+        eval_steps=TRAIN.get("eval_steps", 1000),
+        save_steps=TRAIN.get("save_steps", 1000),
+        logging_steps=TRAIN.get("logging_steps", 1000),
+        wandb_project=WANDB_PROJECT,
+        tokenizer=TOKENIZER,
+        datasetname=lambda wildcards: (
+            f"gpn_freeze_{wildcards.arm}_{wildcards.chip_target}"
+            f"_d{wildcards.depth}_{wildcards.condition}_{wildcards.freeze_method}_seed{wildcards.seed}"
+        ),
+    shell:
+        r"""
+        echo "TMPDIR is $TMPDIR" ; \
+        bash "{SCRIPTS_DIR}/run_classifier_freeze.sh" \
+          --pretrained-path '{params.pretrained_path}' \
+          --out-dir '{output.model_dir}' \
+          --data-dir '{params.data_dir}' \
+          --datasetname '{params.datasetname}' \
+          --seed {wildcards.seed} \
+          --num-conv-layers {wildcards.depth} \
+          --freeze-method {params.freeze_method} \
+          --lpft-unfreeze-step {params.lpft_unfreeze_step} \
+          --differential-lr-ratio {params.differential_lr_ratio} \
+          --head-learning-rate {params.head_learning_rate} \
+          --early-stop-min-step {params.early_stop_min_step} \
+          --classification-head {params.classification_head} \
+          --seq-length {params.seq_length} \
+          --learning-rate {params.learning_rate} \
+          --weight-decay {params.weight_decay} \
+          --conv-dropout-p {params.conv_dropout_p} \
+          --hidden-dropout-prob {params.hidden_dropout_prob} \
+          --lstm-pool-size {params.lstm_pool_size} \
+          --lstm-pool-stride {params.lstm_pool_stride} \
+          --max-steps {params.max_steps} \
+          --warmup-steps {params.warmup_steps} \
+          --per-device-train-batch-size {params.train_batch} \
+          --per-device-eval-batch-size {params.eval_batch} \
+          --gradient-accumulation-steps {params.grad_accum} \
+          --eval-steps {params.eval_steps} \
+          --save-steps {params.save_steps} \
+          --logging-steps {params.logging_steps} \
+          --wandb-project {params.wandb_project} \
+          --tokenizer '{params.tokenizer}'
+        """
+
+
+# ---- Per-run metrics + roll-up ----
+
+rule summarize_gpn_sliced_run:
+    """
+    Pull eval/test auPRC + loss from the run's trainer_state.json, count
+    positives/negatives per split, count peaks from the archive data config.
+    """
+    input:
+        model_file=f"{OUTPUT_ROOT}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/model.safetensors",
+        train_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_positives.parquet",
+        train_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/train_negatives.parquet",
+        val_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_positives.parquet",
+        val_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/val_negatives.parquet",
+        test_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_positives.parquet",
+        test_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_negatives.parquet",
+        data_config=f"{DATA_CONFIG_DIR}/{{chip_target}}.yaml",
+    output:
+        summary=f"{METRICS_ROOT}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}.json",
+    params:
+        model_dir=lambda wildcards: (
+            f"{OUTPUT_ROOT}/{wildcards.arm}/{wildcards.chip_target}"
+            f"/depth-{wildcards.depth}/{wildcards.condition}"
+            f"/freeze-{wildcards.freeze_method}/seed-{wildcards.seed}"
+        ),
+        data_dir=lambda wildcards: f"{DATA_OUTPUT_ROOT}/{wildcards.chip_target}",
+        backbone_trainable=str(PRETRAINED_BACKBONE_TRAINABLE).lower(),
+        max_steps=TRAIN["max_steps"],
+        learning_rate=lambda wildcards: SCRATCH_LEARNING_RATE if wildcards.condition == "scratch" else TRAIN["learning_rate"],
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/summarize_gpn_sliced_run.py" \
+          --model-dir {params.model_dir} \
+          --data-dir {params.data_dir} \
+          --data-config {input.data_config} \
+          --tf {wildcards.chip_target} \
+          --arm {wildcards.arm} \
+          --depth {wildcards.depth} \
+          --condition {wildcards.condition} \
+          --freeze-method {wildcards.freeze_method} \
+          --seed {wildcards.seed} \
+          --pretrained-backbone-trainable {params.backbone_trainable} \
+          --max-steps {params.max_steps} \
+          --learning-rate {params.learning_rate} \
+          --output {output.summary}
+        """
+
+
+rule aggregate_gpn_sliced_metrics:
+    input:
+        per_run_metric_outputs(),
+    output:
+        csv=AGGREGATED_METRICS_CSV,
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/aggregate_gpn_sliced_metrics.py" \
+          --inputs {input} \
+          --output {output.csv}
+        """
+
+
+# ---- auPRC / auROC plots ----
+
+rule plot_gpn_sliced_per_run:
+    """
+    auPRC/auROC plot for a single training run.
+
+    Probabilities are cached as a .npy file alongside the plots. Snakemake cache semantics:
+    - Delete only the PDF → Snakemake re-runs this rule; script finds the .npy and skips
+      GPU inference, regenerating only the plots.
+    - Delete the .npy → forces full GPU re-inference on the next run.
+    """
+    input:
+        model_file=f"{OUTPUT_ROOT}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/model.safetensors",
+        test_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_positives.parquet",
+        test_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_negatives.parquet",
+    output:
+        pr_plot=f"{PER_RUN_EVAL_DIR}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/{{chip_target}}_PR.pdf",
+        roc_plot=f"{PER_RUN_EVAL_DIR}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/{{chip_target}}_ROC.pdf",
+        metrics=f"{PER_RUN_EVAL_DIR}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/{{chip_target}}_metrics.csv",
+        probs_cache=f"{PER_RUN_EVAL_DIR}/{{arm}}/{{chip_target}}/depth-{{depth}}/{{condition}}/freeze-{{freeze_method}}/seed-{{seed}}/{{chip_target}}{PER_RUN_PROBS_SUFFIX}",
+    threads: 2
+    resources:
+        mem_mb=32000,
+        gres="gpu:1",
+        gpus=1,
+        runtime="3h",
+    params:
+        model_dir=lambda wildcards: (
+            f"{OUTPUT_ROOT}/{wildcards.arm}/{wildcards.chip_target}"
+            f"/depth-{wildcards.depth}/{wildcards.condition}"
+            f"/freeze-{wildcards.freeze_method}/seed-{wildcards.seed}"
+        ),
+        output_dir=lambda wildcards: (
+            f"{PER_RUN_EVAL_DIR}/{wildcards.arm}/{wildcards.chip_target}"
+            f"/depth-{wildcards.depth}/{wildcards.condition}"
+            f"/freeze-{wildcards.freeze_method}/seed-{wildcards.seed}"
+        ),
+        data_dir=lambda wildcards: f"{DATA_OUTPUT_ROOT}/{wildcards.chip_target}",
+        seq_length=TRAIN["seq_length"],
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/run_auPRC_on_one.py" \
+          --test-data-dir {params.data_dir} \
+          --model-dirs {params.model_dir} \
+          --model-names model \
+          --name {wildcards.chip_target} \
+          --output-dir {params.output_dir} \
+          --max-length {params.seq_length}
+        """
+
+
+rule plot_gpn_sliced_aggregate:
+    """
+    Aggregate PR/ROC overlay for all conditions × seeds at a given
+    (tf, depth, freeze_method). One plot per freeze method.
+    No GPU required: reads pre-computed .npy probability caches from plot_gpn_sliced_per_run.
+    Lines are colored by condition (pretrained=blue, scratch=orange) with linestyle cycling
+    across seeds within each condition.
+    """
+    input:
+        probs_caches=per_run_probs_for_tf_depth_method,
+        test_positives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_positives.parquet",
+        test_negatives=f"{DATA_OUTPUT_ROOT}/{{chip_target}}/test_negatives.parquet",
+    output:
+        pr_plot=f"{AGGREGATE_EVAL_DIR}/{{chip_target}}/depth-{{depth}}/freeze-{{freeze_method}}/{{chip_target}}_d{{depth}}_PR.pdf",
+        pr_png=f"{AGGREGATE_EVAL_DIR}/{{chip_target}}/depth-{{depth}}/freeze-{{freeze_method}}/{{chip_target}}_d{{depth}}_PR.png",
+        roc_plot=f"{AGGREGATE_EVAL_DIR}/{{chip_target}}/depth-{{depth}}/freeze-{{freeze_method}}/{{chip_target}}_d{{depth}}_ROC.pdf",
+        roc_png=f"{AGGREGATE_EVAL_DIR}/{{chip_target}}/depth-{{depth}}/freeze-{{freeze_method}}/{{chip_target}}_d{{depth}}_ROC.png",
+        metrics=f"{AGGREGATE_EVAL_DIR}/{{chip_target}}/depth-{{depth}}/freeze-{{freeze_method}}/{{chip_target}}_d{{depth}}_metrics.csv",
+    threads: 1
+    resources:
+        mem_mb=8000,
+        runtime="30m",
+    params:
+        data_dir=lambda wildcards: f"{DATA_OUTPUT_ROOT}/{wildcards.chip_target}",
+        output_dir=lambda wildcards: (
+            f"{AGGREGATE_EVAL_DIR}/{wildcards.chip_target}/depth-{wildcards.depth}"
+            f"/freeze-{wildcards.freeze_method}"
+        ),
+        arm=lambda wildcards: arm_for_depth(int(wildcards.depth)),
+        # Parallel lists must match the per_run_probs_for_tf_depth_method ordering
+        # (outer loop: all MODEL_CONDITIONS, inner loop: seeds for the arm)
+        conditions=lambda wildcards: " ".join(
+            cond
+            for cond in MODEL_CONDITIONS
+            for _ in seeds_for_arm(arm_for_depth(int(wildcards.depth)))
+        ),
+        seeds=lambda wildcards: " ".join(
+            str(seed)
+            for cond in MODEL_CONDITIONS
+            for seed in seeds_for_arm(arm_for_depth(int(wildcards.depth)))
+        ),
+    shell:
+        r"""
+        python "{SCRIPTS_DIR}/plot_gpn_sliced_aggregate_auprc.py" \
+          --test-data-dir {params.data_dir} \
+          --probs-caches {input.probs_caches} \
+          --conditions {params.conditions} \
+          --seeds {params.seeds} \
+          --arm {params.arm} \
+          --tf {wildcards.chip_target} \
+          --depth {wildcards.depth} \
+          --freeze-method {wildcards.freeze_method} \
+          --output-dir {params.output_dir}
+        """

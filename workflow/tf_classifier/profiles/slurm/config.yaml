@@ -1,0 +1,25 @@
+# Tell Snakemake to use the Slurm executor plugin
+executor: slurm
+
+# How many cluster-jobs may be alive at once:
+jobs: 1
+
+# Default Slurm parameters (overridable per-rule)
+default-resources:
+  mem_mb: 16000
+  runtime: 480
+  threads: 1
+  # Optional: a large scratch dir for job temp files (exported as TMPDIR).
+  # tmpdir: "/path/to/large/tmp"
+  # Optional: extra sbatch flags, e.g. to exclude a node.
+  # slurm_extra: "'--exclude=NODE'"
+
+
+# How long to wait for outputs to appear after job completion
+latency-wait: 60
+
+# How many times to retry a failed job
+retries: 2
+
+# Only consider modification times to decide reruns
+# rerun-triggers: mtime
