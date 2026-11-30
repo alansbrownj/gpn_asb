@@ -1,20 +1,17 @@
-# GPN (Genomic Pre-trained Network)
-[![hgt_genome_392c4_a47ce0](https://github.com/user-attachments/assets/282b6204-156b-4b6d-83ff-2f4a53a9bb2e)](https://genome.ucsc.edu/s/gbenegas/gpn-arabidopsis)
- 
-Code and resources from [GPN](https://doi.org/10.1073/pnas.2311219120) and related genomic language models.
+# GPN (Genomic Pre-trained Network) modified 
+The GPN pretraining code is initially from: [GPN](https://doi.org/10.1073/pnas.2311219120).
+
+It has been extended to allow for the different fine-tuning methods and analyses used in [An apicomplexan-specific foundation model improves prediction of regulatory genomic signals in _Plasmodium falciparum_](https://doi.org/10.64898/2026.11.12.766050).
 
 ## Table of contents
 - [Installation](#installation)
 - [Quick start](#quick-start)
-- [Modeling frameworks](#modeling-frameworks)
-- [Applications of the models](#applications-of-the-models)
 - [GPN](#gpn)
-- [GPN-MSA](#gpn-msa)
 - [Citation](#citation)
 
 ## Installation
 ```bash
-pip install git+https://github.com/songlab-cal/gpn.git
+pip install git+https://github.com/alansbrownj/gpn_asb.git
 ```
 
 ## Quick start
@@ -26,19 +23,6 @@ model = AutoModelForMaskedLM.from_pretrained("songlab/gpn-brassicales")
 # or
 model = AutoModelForMaskedLM.from_pretrained("songlab/gpn-msa-sapiens")
 ```
-
-## Modeling frameworks
-| Model | Paper | Notes |
-| --------- | --- | ----------- |
-| GPN | [Benegas et al. 2023](https://doi.org/10.1073/pnas.2311219120) | Requires unaligned genomes | 
-| GPN-MSA | [Benegas et al. 2025](https://www.nature.com/articles/s41587-024-02511-w) | Requires aligned genomes for both training and inference |
-
-## Applications of the models
-| Paper |  Model | Dataset | Code | Resources on HuggingFace 🤗 |
-|  -- | --- | ------- | ---- | -------------- |
-| [Benegas et al. 2023](https://doi.org/10.1073/pnas.2311219120) | GPN | Arabidopsis and other Brassicale plants | [analysis/gpn_arabidopsis](analysis/gpn_arabidopsis) |  [Model, dataset, intermediate results](https://huggingface.co/collections/songlab/gpn-653191edcb0270ed05ad2c3e) |
-| [Benegas et al. 2025](https://www.nature.com/articles/s41587-024-02511-w) | GPN-MSA | Human and other vertebrates | [analysis/gpn-msa_human](analysis/gpn-msa_human) | [Model, dataset, benchmarks, predictions](https://huggingface.co/collections/songlab/gpn-msa-65319280c93c85e11c803887) |
-| [Benegas et al. 2025b](https://www.biorxiv.org/content/10.1101/2025.02.11.637758v1) | GPN | Animal promoters | [analysis/gpn_animal_promoter](analysis/gpn_animal_promoter) | [Model, dataset, benchmarks](https://huggingface.co/collections/songlab/traitgym-6796d4fbb825d5b94e65d30f) |
  
 ## GPN
 Can also be called GPN-SS (single sequence).
@@ -72,33 +56,22 @@ WANDB_PROJECT=your_project torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICE
     --ddp_find_unused_parameters False \
     --bf16 --bf16_full_eval \
 ```
-3. Extract embeddings
-    - Input file requires `chrom`, `start`, `end`
-    - Example:
-```bash
-torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}') -m gpn.ss.get_embeddings windows.parquet genome.fa.gz 100 your_output_dir \
-    results.parquet --per_device_batch_size 4000 --is_file --dataloader_num_workers 16
-```
-4. Variant effect prediction
-    - Input file requires `chrom`, `pos`, `ref`, `alt`
-    - Example:
-```bash
-torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}') -m gpn.ss.run_vep variants.parquet genome.fa.gz 512 your_output_dir results.parquet \
-    --per_device_batch-size 4000 --is_file --dataloader_num_workers 16
-```
-
-## GPN-MSA
-
-### Examples
-* Play with the model: `examples/msa/basic_example.ipynb`
-* Variant effect prediction: `examples/msa/vep.ipynb`
-* Training (human): `examples/msa/training.ipynb`
-
-### Training on other species (e.g. other vertebrates, plants)
-* See https://github.com/songlab-cal/gpn/issues/28, https://github.com/songlab-cal/gpn/discussions/40
-* Another source for plant alignments: https://plantregmap.gao-lab.org/download.php#alignment-conservation
 
 ## Citation
+[An apicomplexan-specific foundation model improves prediction of regulatory genomic signals in _Plasmodium falciparum_](https://doi.org/10.64898/2026.11.12.766050)
+```bibtex
+@article {Brown2026.11.12.766050,
+	author = {Brown, Alan S. and Yang, Jianyu and Llin{\'a}s, Manuel and Mahony, Shaun},
+	title = {An apicomplexan-specific foundation model improves prediction of regulatory genomic signals in Plasmodium falciparum},
+	elocation-id = {2026.11.12.766050},
+	year = {2026},
+	doi = {10.64898/2026.11.12.766050},
+	URL = {https://www.biorxiv.org/content/early/2026/11/16/2026.11.12.766050},
+	eprint = {https://www.biorxiv.org/content/early/2026/11/16/2026.11.12.766050.full.pdf},
+	journal = {bioRxiv}
+}
+```
+
 [GPN](https://doi.org/10.1073/pnas.2311219120):
 ```bibtex
 @article{benegas2023dna,
@@ -110,17 +83,5 @@ torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}')
   pages={e2311219120},
   year={2023},
   publisher={National Acad Sciences}
-}
-```
-
-[GPN-MSA](https://www.nature.com/articles/s41587-024-02511-w):
-```bibtex
-@article{benegas2025dna,
-  title={A DNA language model based on multispecies alignment predicts the effects of genome-wide variants},
-  author={Benegas, Gonzalo and Albors, Carlos and Aw, Alan J and Ye, Chengzhong and Song, Yun S},
-  journal={Nature Biotechnology},
-  pages={1--6},
-  year={2025},
-  publisher={Nature Publishing Group US New York}
 }
 ```
