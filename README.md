@@ -45,7 +45,6 @@ Can also be called GPN-SS (single sequence).
     - Track metrics with TensorBoard (`--report_to tensorboard`) or [Weights & Biases](https://wandb.ai/) (`--report_to wandb`).
     - Model types (`--model_type`):
       - `ConvNet` is the dilated-CNN architecture used in the paper. It is required by the classifier fine-tuning scripts below.
-      - `GPN` and `GPNRoFormer` (Transformer) are also available.
     - Specify config overrides, e.g. `--config_overrides n_layers=30`.
     - The number of steps that you can train without overfitting depends on the size and diversity of your dataset.
     - Example (illustrative settings, single training run):
@@ -53,7 +52,7 @@ Can also be called GPN-SS (single sequence).
 WANDB_PROJECT=your_project torchrun --nproc_per_node=$(echo $CUDA_VISIBLE_DEVICES | awk -F',' '{print NF}') -m gpn.ss.run_mlm --do_train --do_eval \
     --report_to wandb --prediction_loss_only True --remove_unused_columns False \
     --dataset_name results/dataset/defined --tokenizer_name gonzalobenegas/tokenizer-dna-mlm \
-    --soft_masked_loss_weight_train 0.1 --soft_masked_loss_weight_evaluation 0.0 \
+    --soft_masked_loss_weight_train 1 --soft_masked_loss_weight_evaluation 1 \
     --weight_decay 0.01 --optim adamw_torch \
     --dataloader_num_workers 16 --seed 42 \
     --save_strategy steps --save_steps 10000 --eval_strategy steps \
