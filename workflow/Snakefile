@@ -3,6 +3,8 @@ import pandas as pd
 configfile: "config/config.yaml"
 # print(config)
 
+## the first column of the assemblies file is uesd for the index. has assembly names. 
+## if I want to add my own datasets, I could add those names to the bottom of that file. 
 assemblies = pd.read_csv(config["assemblies_path"], sep="\t", index_col=0)
 training_assemblies = [
     a for a in assemblies.index
@@ -18,8 +20,22 @@ include: "rules/download.smk"
 include: "rules/intervals.smk"
 include: "rules/dataset.smk"
 
+# going to add to the imported rules so that I can generate a dataset based on 
+# a random seed
+
+# for i in expand("results/random_seed_dataset/1234/data/{split}", split=splits):
+#     print(i, end=" ")
+# print()
+## output:
+# results/random_seed_dataset/1234/data/train results/random_seed_dataset/1234/data/validation results/random_seed_dataset/1234/data/test 
+
+# for i in expand("results/dataset/{intervals}/data/{split}", split=splits, intervals=target_intervals):
+#     print(i, end=" ")
+# print()
 
 rule all:
     input:
         expand("results/dataset/{intervals}/data/{split}", split=splits, intervals=target_intervals),
         # expand("results/intervals/{assembly}/non_blacklist.csv", assembly=assemblies.index),
+
+

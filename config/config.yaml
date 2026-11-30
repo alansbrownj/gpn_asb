@@ -1,4 +1,5 @@
 # assumes the first column contains the assembly name
+# config/assemblies.tsv lists the 51 apicomplexan assemblies (NCBI accessions) used in the paper.
 assemblies_path: "config/assemblies.tsv"
 
 # Intervals from fasta file used for training:
@@ -8,15 +9,19 @@ assemblies_path: "config/assemblies.tsv"
 # - "balanced_v1": recipe used in original paper
 # - "non_blacklist": uses my custom beds to remove blacklisted regions 
 # - "feature_and_promoter_only": a chosen feature plus, promoter regions
-# - "only_promoter_intervals": only promoter regions using mRNA. currently using 1000bp upstream and downstream
-target_intervals: "only_promoter_intervals"
+# - "only_promoter_intervals": only promoter regions (promoter_upstream/downstream around mRNA starts)
+# - "tss_centered": TSS +/- tss_flank (default 1000bp)
+#
+# The paper's pretraining data were built with the random-seed targets
+#   results/random_seed_dataset/{seed}/data/{train,validation,test}
+# which always use (jittered) "defined" intervals for training. With "defined"
+# here, validation/test use the whole held-out Pf3D7 chromosomes
+# (non_blacklist_white), as in the paper.
+target_intervals: "defined"
 
 window_size: 512
 step_size: 256
 add_rc: True
-
-promoter_upstream: 1000
-promoter_downstream: 1000
 
 ## I am setting whole chromosomes to test and validation, everything else is training
 # chroms will be randomly assigned to splits
@@ -24,6 +29,14 @@ promoter_downstream: 1000
 #   train: 0.99
 #   validation: 0.005
 #   test: 0.005
+
+# Optional: path to the minimap2 executable (default: `minimap2` on PATH).
+# minimap2: /path/to/minimap2
+
+# Held-out ("whitelist") Pf3D7 chromosomes. These single-chromosome fasta files
+# must be placed in results/for_making_blacklist/ before running (see README).
+# Regions of every training genome that align to them (minimap2 -x asm5) are
+# blacklisted so they cannot leak into training.
 
 # GCF_000002765.6 is P. falciparum 3D7
 whitelist_annotation_file: "GCF_000002765.6.gff.gz"
@@ -34,10 +47,10 @@ whitelist_assemblies:
   - chr13_NC_004331.3.fa.gz
 
 whitelist_validation_hold_out:
-- "chr13_NC_004331.3.fa.gz"  # Plasmodium falciparum 3D7 chr 13
+- "chr13_NC_004331.3.fa.gz"  # Plasmodium falciparum 3D7 chr 13: Pf3D7_13_v3
 
 whitelist_test_hold_out:
-- "chr14_NC_037283.1.fa.gz"  # Plasmodium falciparum 3D7 chr 14
+- "chr14_NC_037283.1.fa.gz"  # Plasmodium falciparum 3D7 chr 14: Pf3D7_14_v3
 
 # this chroms are forced to be in validation set
 whitelist_validation_chroms:
